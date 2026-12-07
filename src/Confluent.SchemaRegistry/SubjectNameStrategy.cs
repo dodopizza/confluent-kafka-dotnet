@@ -47,7 +47,7 @@ namespace Confluent.SchemaRegistry
     /// <param name="recordType">
     ///     The type name of the data being written.
     /// </param>
-    public delegate Task<string> AsyncSubjectNameStrategyDelegate(SerializationContext context, string recordType);
+    public delegate ValueTask<string> AsyncSubjectNameStrategyDelegate(SerializationContext context, string recordType);
 
 
     /// <summary>
@@ -96,7 +96,10 @@ namespace Confluent.SchemaRegistry
     ///     This strategy queries schema registry for the associated subject name for the topic.
     ///     The topic is passed as the resource name to schema registry. If there is a configuration
     ///     property named "subject.name.strategy.kafka.cluster.id", then its value will be passed
-    ///     as the resource namespace; otherwise the value "-" will be passed as the resource namespace.
+    ///     as the resource namespace. Otherwise, if the producer or consumer supplied a cluster id
+    ///     resolver via <see cref="SetClusterIdResolver" />, the id it resolves to is used, resolved
+    ///     when the association is looked up. Failing both, the value "-" will be passed as the
+    ///     resource namespace.
     ///     
     ///     If more than one subject is returned from the query, an exception will be thrown.
     ///     If no subjects are returned from the query, then the behavior will fall back
@@ -124,6 +127,8 @@ namespace Confluent.SchemaRegistry
 
         private readonly ISchemaRegistryClient schemaRegistryClient;
         private readonly string kafkaClusterId;
+        private readonly bool kafkaClusterIdSet;
+        private Func<Task<string>> clusterIdResolver;
         private readonly SubjectNameStrategy fallbackSubjectNameStrategy;
         private readonly ConcurrentDictionary<CacheKey, string> subjectNameCache;
 
@@ -149,6 +154,10 @@ namespace Confluent.SchemaRegistry
                     if (kvp.Key == KafkaClusterIdConfig)
                     {
                         this.kafkaClusterId = kvp.Value;
+                        // Track this separately: the default is the namespace
+                        // wildcard rather than null, so the field alone cannot
+                        // distinguish "not configured" from "configured".
+                        this.kafkaClusterIdSet = true;
                     }
                     else if (kvp.Key == FallbackTypeConfig)
                     {
@@ -176,51 +185,112 @@ namespace Confluent.SchemaRegistry
         }
 
         /// <summary>
+        ///     **EXPERIMENTAL**: subject to change or removal.
+        ///
+        ///     Supply a resolver for the id of the Kafka cluster the client is
+        ///     connected to, to be used as the resource namespace when looking up
+        ///     associations.
+        ///
+        ///     The resolver is only invoked when an association is looked up, never
+        ///     during construction, so constructing the client never waits on a
+        ///     broker. Subject names are cached per topic, so lookups - and hence
+        ///     resolver invocations - are rare. A cluster id specified via
+        ///     <see cref="KafkaClusterIdConfig" /> always wins; otherwise the most
+        ///     recently supplied resolver is used.
+        ///
+        ///     The resolver is bound to the client that supplied it and fails once
+        ///     that client is disposed, so a serde using this strategy must not
+        ///     outlive the producer or consumer it was handed to.
+        /// </summary>
+        /// <param name="clusterIdResolver">
+        ///     Resolves the Kafka cluster id, returning a task that completes with
+        ///     null if it cannot be resolved.
+        /// </param>
+        public void SetClusterIdResolver(Func<Task<string>> clusterIdResolver)
+        {
+            if (kafkaClusterIdSet)
+            {
+                return;
+            }
+
+            this.clusterIdResolver = clusterIdResolver;
+        }
+
+        // Not cached here: the subject name cache already keeps association
+        // lookups rare, and the client caches the cluster id itself once known.
+        // Concurrent lookups share the client's single resolution in flight.
+        private async Task<string> ResolveClusterIdAsync()
+        {
+            if (kafkaClusterIdSet)
+            {
+                return kafkaClusterId;
+            }
+
+            var resolver = clusterIdResolver;
+            if (resolver == null)
+            {
+                return NamespaceWildcard;
+            }
+
+            return await resolver().ConfigureAwait(false)
+                ?? throw new InvalidOperationException(
+                    "The Kafka cluster id could not be resolved, which typically means " +
+                    "the client has not reached a broker yet. Set " +
+                    $"{KafkaClusterIdConfig} to supply it explicitly.");
+        }
+
+        /// <summary>
         ///     Asynchronously gets the subject name for the given serialization context and record type.
+        ///     Completes synchronously, without allocating, when the subject name is already cached.
         /// </summary>
         /// <param name="context">The serialization context.</param>
         /// <param name="recordType">The type name of the data being written.</param>
-        /// <returns>A task that resolves to the subject name.</returns>
-        public async Task<string> GetSubjectNameAsync(SerializationContext context, string recordType)
+        /// <returns>A value task that resolves to the subject name.</returns>
+        public ValueTask<string> GetSubjectNameAsync(SerializationContext context, string recordType)
         {
             if (context.Topic == null)
             {
-                return null;
+                return default;
             }
 
             var cacheKey = new CacheKey(context.Topic, context.Component == MessageComponentType.Key, recordType);
 
-            if (!subjectNameCache.TryGetValue(cacheKey, out var associatedSubject))
+            return subjectNameCache.TryGetValue(cacheKey, out var cachedSubject)
+                ? new ValueTask<string>(cachedSubject)
+                : new ValueTask<string>(ResolveSubjectNameAsync(context, recordType, cacheKey));
+        }
+
+        private async Task<string> ResolveSubjectNameAsync(
+            SerializationContext context, string recordType, CacheKey cacheKey)
+        {
+            var lookupSubject = schemaRegistryClient != null
+                ? await LookupAssociationAsync(context).ConfigureAwait(false)
+                : null;
+            string subjectToCache;
+            if (lookupSubject != null)
             {
-                var lookupSubject = schemaRegistryClient != null
-                    ? await LookupAssociationAsync(context).ConfigureAwait(false)
-                    : null;
-                string subjectToCache;
-                if (lookupSubject != null)
-                {
-                    subjectToCache = lookupSubject;
-                }
-                else if (fallbackSubjectNameStrategy != SubjectNameStrategy.None)
-                {
-                    // No association found — apply fallback and cache the final subject name.
-                    subjectToCache = GetFallbackSubjectName(context, recordType);
-                }
-                else
-                {
-                    throw new InvalidOperationException(
-                        $"No associated subject found for topic {context.Topic}");
-                }
-                // Clean cache if it's getting too large
-                if (subjectNameCache.Count >= DefaultCacheCapacity)
-                {
-                    subjectNameCache.Clear();
-                }
-                associatedSubject = subjectToCache;
-                if (!subjectNameCache.TryAdd(cacheKey, subjectToCache)
-                    && subjectNameCache.TryGetValue(cacheKey, out var existingSubject))
-                {
-                    associatedSubject = existingSubject;
-                }
+                subjectToCache = lookupSubject;
+            }
+            else if (fallbackSubjectNameStrategy != SubjectNameStrategy.None)
+            {
+                // No association found — apply fallback and cache the final subject name.
+                subjectToCache = GetFallbackSubjectName(context, recordType);
+            }
+            else
+            {
+                throw new InvalidOperationException(
+                    $"No associated subject found for topic {context.Topic}");
+            }
+            // Clean cache if it's getting too large
+            if (subjectNameCache.Count >= DefaultCacheCapacity)
+            {
+                subjectNameCache.Clear();
+            }
+            var associatedSubject = subjectToCache;
+            if (!subjectNameCache.TryAdd(cacheKey, subjectToCache)
+                && subjectNameCache.TryGetValue(cacheKey, out var existingSubject))
+            {
+                associatedSubject = existingSubject;
             }
             return associatedSubject;
         }
@@ -231,12 +301,14 @@ namespace Confluent.SchemaRegistry
             var isKey = context.Component == MessageComponentType.Key;
             var associationTypes = new List<string> { isKey ? "key" : "value" };
 
+            var kafkaClusterId = await ResolveClusterIdAsync().ConfigureAwait(false);
+
             IList<Association> associations;
             try
             {
                 associations = await schemaRegistryClient.GetAssociationsByResourceNameAsync(
                     context.Topic,
-                    kafkaClusterId ?? NamespaceWildcard,
+                    kafkaClusterId,
                     "topic",
                     associationTypes,
                     null,
@@ -275,7 +347,7 @@ namespace Confluent.SchemaRegistry
         /// <summary>
         ///     Cache key for the association registry lookup, based on topic, isKey, and recordType.
         /// </summary>
-        private readonly struct CacheKey : IEquatable<CacheKey>
+        internal readonly struct CacheKey : IEquatable<CacheKey>
         {
             public readonly string Topic;
             public readonly bool IsKey;
@@ -355,23 +427,105 @@ namespace Confluent.SchemaRegistry
             this SubjectNameStrategy strategy,
             ISchemaRegistryClient schemaRegistryClient = null,
             IEnumerable<KeyValuePair<string, string>> config = null)
+            => strategy.ToAsyncDelegate(schemaRegistryClient, config, out _);
+
+        /// <summary>
+        ///     **EXPERIMENTAL**: subject to change or removal.
+        ///
+        ///     Provide an async functional implementation corresponding to the enum value,
+        ///     additionally exposing the <see cref="AssociatedNameStrategy" /> instance
+        ///     backing it, if any.
+        ///
+        ///     The instance is needed to supply the Kafka cluster id resolver after
+        ///     construction - refer to <see cref="AssociatedNameStrategy.SetClusterIdResolver" />.
+        /// </summary>
+        /// <param name="strategy">The subject name strategy.</param>
+        /// <param name="schemaRegistryClient">
+        ///     Optional. Required when strategy is <see cref="SubjectNameStrategy.Associated"/>.
+        ///     The schema registry client to use for lookups.
+        /// </param>
+        /// <param name="config">
+        ///     Optional. Used when strategy is <see cref="SubjectNameStrategy.Associated"/>.
+        ///     The configuration.
+        /// </param>
+        /// <param name="associatedNameStrategy">
+        ///     The strategy instance backing the returned delegate when
+        ///     <paramref name="strategy" /> is <see cref="SubjectNameStrategy.Associated"/>,
+        ///     otherwise null.
+        /// </param>
+        /// <returns>An AsyncSubjectNameStrategyDelegate.</returns>
+        public static AsyncSubjectNameStrategyDelegate ToAsyncDelegate(
+            this SubjectNameStrategy strategy,
+            ISchemaRegistryClient schemaRegistryClient,
+            IEnumerable<KeyValuePair<string, string>> config,
+            out AssociatedNameStrategy associatedNameStrategy)
         {
+            associatedNameStrategy = null;
+
             switch (strategy)
             {
                 case SubjectNameStrategy.Topic:
-                    return (context, recordType) => Task.FromResult(
-                        $"{context.Topic}" + (context.Component == MessageComponentType.Key ? "-key" : "-value"));
+                    return new CachedSubjectNames(
+                        (context, recordType) =>
+                            $"{context.Topic}" + (context.Component == MessageComponentType.Key ? "-key" : "-value")).Get;
                 case SubjectNameStrategy.Record:
-                    return (context, recordType) => Task.FromResult(recordType != null ? $"{recordType}" : null);
+                    return new CachedSubjectNames(
+                        (context, recordType) => recordType != null ? $"{recordType}" : null).Get;
                 case SubjectNameStrategy.TopicRecord:
-                    return (context, recordType) => Task.FromResult(recordType != null ? $"{context.Topic}-{recordType}" : null);
+                    return new CachedSubjectNames(
+                        (context, recordType) => recordType != null ? $"{context.Topic}-{recordType}" : null).Get;
                 case SubjectNameStrategy.Associated:
                     var associatedStrategy = new AssociatedNameStrategy(schemaRegistryClient, config);
+                    associatedNameStrategy = associatedStrategy;
                     return (context, recordType) => associatedStrategy.GetSubjectNameAsync(context, recordType);
                 case SubjectNameStrategy.None:
-                    return (context, recordType) => Task.FromResult<string>(null);
+                    return (context, recordType) => default;
                 default:
                     throw new ArgumentException($"Unknown SubjectNameStrategy: {strategy}");
+            }
+        }
+
+        /// <summary>
+        ///     Memoizes the subject names produced by a stateless subject name function,
+        ///     so that serializing / deserializing a message allocates neither the
+        ///     subject name string nor a task once the (topic, component, record type)
+        ///     combination has been seen.
+        /// </summary>
+        private sealed class CachedSubjectNames
+        {
+            private const int Capacity = 1000;
+
+            private readonly Func<SerializationContext, string, string> compute;
+            private readonly ConcurrentDictionary<AssociatedNameStrategy.CacheKey, string> cache =
+                new ConcurrentDictionary<AssociatedNameStrategy.CacheKey, string>();
+
+            public CachedSubjectNames(Func<SerializationContext, string, string> compute)
+            {
+                this.compute = compute;
+            }
+
+            public ValueTask<string> Get(SerializationContext context, string recordType)
+            {
+                var key = new AssociatedNameStrategy.CacheKey(
+                    context.Topic, context.Component == MessageComponentType.Key, recordType);
+
+                if (cache.TryGetValue(key, out var subject))
+                {
+                    return new ValueTask<string>(subject);
+                }
+
+                subject = compute(context, recordType);
+                if (subject == null)
+                {
+                    return default;
+                }
+
+                // Clean cache if it's getting too large
+                if (cache.Count >= Capacity)
+                {
+                    cache.Clear();
+                }
+                return new ValueTask<string>(cache.GetOrAdd(key, subject));
             }
         }
 

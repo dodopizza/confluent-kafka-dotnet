@@ -30,10 +30,29 @@ using Confluent.Kafka;
 
 namespace Confluent.SchemaRegistry
 {
-    public abstract class AsyncSerde<TParsedSchema>
+    public abstract class AsyncSerde<TParsedSchema> : IClusterIdAware, ISerdeDisposable
     {
         protected ISchemaRegistryClient schemaRegistryClient;
         protected RuleRegistry ruleRegistry;
+
+        /// <summary>
+        ///     **EXPERIMENTAL**: subject to change or removal.
+        ///
+        ///     The associated subject name strategy backing
+        ///     <see cref="subjectNameStrategy" />, when that strategy is
+        ///     <see cref="SubjectNameStrategy.Associated" />. Retained so that the
+        ///     Kafka cluster id resolver can be supplied after construction.
+        /// </summary>
+        protected AssociatedNameStrategy associatedNameStrategy = null;
+
+        /// <summary>
+        ///     **EXPERIMENTAL**: subject to change or removal.
+        ///
+        ///     Whether <see cref="schemaRegistryClient" /> was constructed by a serde
+        ///     builder rather than supplied by the application, and is therefore
+        ///     disposed along with this instance.
+        /// </summary>
+        protected bool ownsSchemaRegistryClient = false;
 
         protected int useSchemaId = -1;
         protected bool useLatestVersion = false;
@@ -70,6 +89,20 @@ namespace Confluent.SchemaRegistry
             this.validationRulesFailFast = config.ValidationRulesFailFast;
         }
 
+        /// <inheritdoc />
+        public void SetClusterIdResolver(Func<Task<string>> clusterIdResolver)
+            => associatedNameStrategy?.SetClusterIdResolver(clusterIdResolver);
+
+        /// <inheritdoc />
+        public virtual void DisposeOwnedResources()
+        {
+            if (ownsSchemaRegistryClient)
+            {
+                schemaRegistryClient?.Dispose();
+                ownsSchemaRegistryClient = false;
+            }
+        }
+
         /// <summary>
         ///     Returns true when inline validation rules should run at the given phase.
         ///
@@ -104,22 +137,27 @@ namespace Confluent.SchemaRegistry
             return executor;
         }
 
-        protected async Task<string> GetSubjectName(string topic, bool isKey, string recordType)
+        // Not async, so that the result of the (cached) subject name strategy is
+        // passed through as is, rather than being wrapped in a new task per message.
+        protected ValueTask<string> GetSubjectName(string topic, bool isKey, string recordType)
         {
-            string subject = this.subjectNameStrategy != null
-                // use the subject name strategy specified in the serializer config if available.
-                ? await this.subjectNameStrategy(
+            // use the subject name strategy specified in the serializer config if available.
+            if (this.subjectNameStrategy != null)
+            {
+                return this.subjectNameStrategy(
                     new SerializationContext(
                         isKey ? MessageComponentType.Key : MessageComponentType.Value,
                         topic),
-                    recordType).ConfigureAwait(false)
-                // else fall back to the deprecated config from (or default as currently supplied by) SchemaRegistry.
-                : schemaRegistryClient == null
-                    ? null
-                    : isKey
-                        ? schemaRegistryClient.ConstructKeySubjectName(topic, recordType)
-                        : schemaRegistryClient.ConstructValueSubjectName(topic, recordType);
-            return subject;
+                    recordType);
+            }
+
+            // else fall back to the deprecated config from (or default as currently supplied by) SchemaRegistry.
+            string subject = schemaRegistryClient == null
+                ? null
+                : isKey
+                    ? schemaRegistryClient.ConstructKeySubjectName(topic, recordType)
+                    : schemaRegistryClient.ConstructValueSubjectName(topic, recordType);
+            return new ValueTask<string>(subject);
         }
 
         protected async Task<(Schema, TParsedSchema)> GetWriterSchema(string subject, SchemaId writerId, string format = null)
