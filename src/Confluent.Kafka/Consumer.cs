@@ -155,6 +155,18 @@ namespace Confluent.Kafka
 
         private Action<LogMessage> logHandler;
         private object loggerLockObj = new object();
+
+        private void LogAssignmentCheckFailure(string message)
+        {
+            try
+            {
+                logHandler?.Invoke(new LogMessage(kafkaHandle.Name, SyslogLevel.Warning, "ASSIGNCHK", message));
+            }
+            catch (Exception)
+            {
+                // The check is diagnostic only and must not fail the rebalance.
+            }
+        }
         private Librdkafka.LogDelegate logCallbackDelegate;
         private void LogCallback(IntPtr rk, SyslogLevel level, string fac, string buf)
         {
@@ -207,6 +219,7 @@ namespace Confluent.Kafka
                     {
                         if (kafkaHandle.RebalanceProtocol == "COOPERATIVE")
                         {
+                            kafkaHandle.ExpectedRebalancePartitionCount = partitions.Count;
                             IncrementalAssign(partitions.Select(p => new TopicPartitionOffset(p, Offset.Unset)));
                         }
                         else
@@ -246,6 +259,7 @@ namespace Confluent.Kafka
                             }
                         }
 
+                        kafkaHandle.ExpectedRebalancePartitionCount = partitions.Count;
                         IncrementalAssign(sortedAssignTo);
                     }
                     else
@@ -263,6 +277,7 @@ namespace Confluent.Kafka
                     {
                         if (kafkaHandle.RebalanceProtocol == "COOPERATIVE")
                         {
+                            kafkaHandle.ExpectedRebalancePartitionCount = partitions.Count;
                             IncrementalUnassign(partitions);
                         }
                         else
@@ -302,6 +317,7 @@ namespace Confluent.Kafka
                     if (kafkaHandle.RebalanceProtocol == "COOPERATIVE")
                     {
                         // assignTo is always empty, not used in the COOPERATIVE case.
+                        kafkaHandle.ExpectedRebalancePartitionCount = partitions.Count;
                         IncrementalUnassign(partitions);
                     }
                     else
@@ -774,6 +790,7 @@ namespace Confluent.Kafka
             try
             {
                 this.kafkaHandle = SafeKafkaHandle.Create(RdKafkaType.Consumer, configPtr, this);
+                this.kafkaHandle.AssignmentCheckFailed = LogAssignmentCheckFailure;
                 configHandle.SetHandleAsInvalid(); // config object is no longer useable.
 
                 var pollSetConsumerError = kafkaHandle.PollSetConsumer();
