@@ -95,6 +95,12 @@ namespace Confluent.Kafka.Impl
 
         public RdKafkaType type;
 
+        // Set by the rebalance callback right before its (incremental) assign call, consumed by that call:
+        // partitions handed over by the application are seen arriving in librdkafka as an empty list.
+        internal int ExpectedRebalancePartitionCount { get; set; } = -1;
+
+        internal Action<string> AssignmentCheckFailed { get; set; }
+
         private object topicHandlesLock = new object();
         private Dictionary<string, SafeTopicHandle> topicHandles
             = new Dictionary<string, SafeTopicHandle>(StringComparer.Ordinal);
@@ -808,10 +814,14 @@ namespace Confluent.Kafka.Impl
 
         private void AssignImpl(IEnumerable<TopicPartitionOffset> partitions,
                                 Func<IntPtr, IntPtr, ErrorCode> assignMethodErr,
-                                Func<IntPtr, IntPtr, IntPtr> assignMethodError)
+                                Func<IntPtr, IntPtr, IntPtr> assignMethodError,
+                                string assignMethodName)
         {
             ThrowIfHandleClosed();
 
+            var expectedCount = ExpectedRebalancePartitionCount;
+            ExpectedRebalancePartitionCount = -1;
+            var addedCount = 0;
             IntPtr list = IntPtr.Zero;
             if (partitions != null)
             {
@@ -833,8 +843,11 @@ namespace Confluent.Kafka.Impl
                         ptr,
                         (int) Util.Marshal.OffsetOf<rd_kafka_topic_partition>("offset"),
                         partition.Offset);
+                    addedCount++;
                 }
             }
+
+            var nativeCountBeforeCall = GetNativePartitionCount(list);
 
             ErrorCode err = ErrorCode.NoError;
             Error error = null;
@@ -852,6 +865,15 @@ namespace Confluent.Kafka.Impl
                 }
             }
 
+            var nativeCountAfterCall = GetNativePartitionCount(list);
+            if ((expectedCount >= 0 && expectedCount != addedCount) ||
+                addedCount != nativeCountBeforeCall ||
+                nativeCountBeforeCall != nativeCountAfterCall)
+            {
+                ReportAssignmentCheckFailure(assignMethodName, expectedCount, addedCount,
+                    nativeCountBeforeCall, nativeCountAfterCall, partitions, err, error);
+            }
+
             if (list != IntPtr.Zero)
             {
                 Librdkafka.topic_partition_list_destroy(list);
@@ -861,14 +883,43 @@ namespace Confluent.Kafka.Impl
             else if (error != null) { throw new KafkaException(error); }
         }
 
+        private static int GetNativePartitionCount(IntPtr list)
+            => list == IntPtr.Zero
+                ? 0
+                : Util.Marshal.PtrToStructure<rd_kafka_topic_partition_list>(list).cnt;
+
+        private void ReportAssignmentCheckFailure(string assignMethodName, int expectedCount, int addedCount,
+                                                  int nativeCountBeforeCall, int nativeCountAfterCall,
+                                                  IEnumerable<TopicPartitionOffset> partitions,
+                                                  ErrorCode err, Error error)
+        {
+            var callback = AssignmentCheckFailed;
+            if (callback == null) { return; }
+
+            try
+            {
+                var partitionList = partitions == null
+                    ? "null"
+                    : string.Join(", ", partitions.Select(p => $"{p.Topic} [{p.Partition}]@{p.Offset}"));
+                callback($"{assignMethodName}: partition count mismatch: rebalance expected={expectedCount}, " +
+                         $"added to native list={addedCount}, native list before call={nativeCountBeforeCall}, " +
+                         $"native list after call={nativeCountAfterCall}, result={(error != null ? error.Reason : err.ToString())}, " +
+                         $"thread={Environment.CurrentManagedThreadId}, partitions=[{partitionList}]");
+            }
+            catch (Exception)
+            {
+                // The check is diagnostic only and must not fail the assignment.
+            }
+        }
+
         internal void Assign(IEnumerable<TopicPartitionOffset> partitions)
-            => AssignImpl(partitions, Librdkafka.assign, null);
+            => AssignImpl(partitions, Librdkafka.assign, null, "assign");
 
         internal void IncrementalAssign(IEnumerable<TopicPartitionOffset> partitions)
-            => AssignImpl(partitions, null, Librdkafka.incremental_assign);
+            => AssignImpl(partitions, null, Librdkafka.incremental_assign, "incremental_assign");
 
         internal void IncrementalUnassign(IEnumerable<TopicPartitionOffset> partitions)
-            => AssignImpl(partitions, null, Librdkafka.incremental_unassign);
+            => AssignImpl(partitions, null, Librdkafka.incremental_unassign, "incremental_unassign");
 
         internal bool AssignmentLost
         {
